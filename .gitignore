@@ -1,0 +1,35 @@
+# Secrets
+.env
+.env.local
+.streamlit/secrets.toml
+
+# Data — real user data is gitignored; bundled demo CSV stays tracked.
+data/raw/*
+!data/raw/.gitkeep
+data/cache/*
+!data/cache/.gitkeep
+data/cache/channels/*
+!data/cache/channels/.gitkeep
+data/logs/*
+!data/logs/.gitkeep
+data/exports/*
+!data/exports/.gitkeep
+
+# data/demo/ IS tracked on purpose — synthetic dataset so the dashboard
+# runs out of the box. No exclusion needed here.
+
+# Python
+__pycache__/
+*.py[cod]
+*.pkl
+*.parquet
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

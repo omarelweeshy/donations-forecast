@@ -1,0 +1,15 @@
+# FoodBank theme — only sets Streamlit's *framework* defaults (chrome, dropdowns,
+# date pickers). Page-level colours are driven by utils/styles.py CSS, which
+# can be switched between dark/light at runtime. Keep `base = "dark"` so the
+# initial chrome (sidebar, header) loads dark; runtime CSS then re-paints
+# everything we own when the user picks light mode.
+
+[theme]
+base = "dark"
+primaryColor = "#D5F477"
+backgroundColor = "#22222A"
+secondaryBackgroundColor = "#2A2A33"
+font = "sans serif"
+
+[server]
+maxUploadSize = 50
