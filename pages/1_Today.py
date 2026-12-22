@@ -41,7 +41,7 @@ from utils.styles import apply_global_styles, live_banner, section_header
 # ---------------------------------------------------------------------------
 # Streamlit page setup
 # ---------------------------------------------------------------------------
-st.set_page_config(page_title="FoodBank · Today", page_icon=":material/dashboard:", layout="wide")
+st.set_page_config(page_title="Today · Donations Forecast", page_icon=":material/dashboard:", layout="wide")
 apply_global_styles()
 apply_rtl()
 # Hard browser refresh every 30 min — aligned with TTL_FORECAST_DAILY
@@ -127,8 +127,8 @@ if ram_day_today > 0:
 # ---------------------------------------------------------------------------
 st.markdown(
     live_banner(
-        "LIVE · CAIRO",
-        sub=f"{pd.Timestamp.now().strftime('%Y-%m-%d %H:%M')} — auto-refresh every 30 min",
+        t("cairo_time"),
+        sub=f"{pd.Timestamp.now().strftime('%Y-%m-%d %H:%M')} · {t('updates_every')}",
     ),
     unsafe_allow_html=True,
 )
@@ -146,7 +146,7 @@ k2.metric(
 k3.metric(t("yesterday_actual"), fmt_egp(yest_actual))
 k4.metric(
     t("yesterday_error"),
-    f"{yest_err_pct:+.1f}%",
+    f"\u200e{yest_err_pct:+.1f}%",
     delta=f"{t('predicted')}: {fmt_egp(yest_pred)}",
     delta_color="off",
 )
@@ -171,7 +171,7 @@ st.progress(min(max(int(hour_pct), 0), 100) / 100.0)
 # Last 30 days chart
 # ---------------------------------------------------------------------------
 st.markdown(section_header(":material/show_chart:", t("last_30_days"),
-                            "actual line + today's forecast"),
+                            ""),
             unsafe_allow_html=True)
 last30_start = today_ts - pd.Timedelta(days=30)
 mask30 = (pd.to_datetime(daily["date"]) >= last30_start) & (pd.to_datetime(daily["date"]) < today_ts)
@@ -217,7 +217,7 @@ with ytd_col:
         yc2.metric(t("predicted"), fmt_egp(ytd_pred))
         yc3.metric(
             f"Δ",
-            f"{ytd_err:+.1f}%",
+            f"\u200e{ytd_err:+.1f}%",
             delta_color=("normal" if abs(ytd_err) < 10 else "inverse"),
         )
 

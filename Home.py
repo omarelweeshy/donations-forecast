@@ -22,7 +22,7 @@ from utils.styles import apply_global_styles, TOKENS
 
 def _page_setup(redirecting: bool = False) -> None:
     st.set_page_config(
-        page_title="FoodBank Donations",
+        page_title="Donations Forecast",
         page_icon=":material/insights:",
         layout="wide",
         # When we know we're about to redirect, start with the sidebar
@@ -59,8 +59,8 @@ def _sidebar() -> None:
             f"{dot} &nbsp; **{t('metabase_status')}**",
             unsafe_allow_html=True,
         )
-        st.caption(msg)
-        if st.button("Re-test connection", key="sb_retry_metabase",
+        st.caption(msg if config.METABASE_URL else t("sample_data"))
+        if st.button(t("try_again"), key="sb_retry_metabase",
                      icon=":material/sync:", width="stretch"):
             clear_session()
             st.rerun()
@@ -186,30 +186,30 @@ def _render_live_insights() -> None:
         today_actual, today_count = today_so_far()
         pct_collected = (today_actual / today_pred * 100) if today_pred else 0.0
 
-        st.markdown("##### Live insights")
+        st.markdown(f"##### {t('today')}")
         c1, c2, c3 = st.columns(3)
         c1.metric(
-            ":material/track_changes: Today's donation forecast",
+            f":material/track_changes: {t('todays_forecast')}",
             fmt_egp(today_pred),
-            delta=f"so far {fmt_egp(today_actual)} · {pct_collected:.0f}% of forecast",
+            delta=f"{pct_collected:.0f}% {t('collected')}",
             delta_color="off",
         )
         c2.metric(
-            ":material/payments: Today so far",
+            f":material/payments: {t('today_so_far')}",
             fmt_egp(today_actual),
-            delta=f"{today_count:,} donations",
+            delta=f"{today_count:,} {t('donations')}",
             delta_color="off",
         )
         c3.metric(
-            ":material/event: Year-to-date",
+            f":material/event: {t('ytd')}",
             fmt_egp(float(daily[daily["date"].dt.year == today_ts.year]
                           ["total_donations_egp"].sum())),
-            delta=f"{today_ts.year} so far",
+            delta=str(today_ts.year),
             delta_color="off",
         )
         st.write("")  # small spacer
     except Exception as e:
-        st.caption(f":material/info: Live insights unavailable: {e}")
+        st.caption(f":material/info: Could not load today's numbers: {e}")
 
 
 def _render_admin_tools() -> None:
@@ -221,13 +221,13 @@ def _render_admin_tools() -> None:
     required_pin = config.get_admin_pin()
     if not required_pin:
         st.caption(
-            ":material/lock: Admin tools disabled — set `ADMIN_PIN` in `.env` to enable."
+            ":material/lock: To use the admin tools, set `ADMIN_PIN` in `.env`."
         )
         return
 
     if not st.session_state.get("admin_pin_ok"):
         with st.expander(":material/lock: Admin tools", expanded=False):
-            st.caption("Enter the admin PIN to unlock cache + model controls.")
+            st.caption("Enter the admin PIN.")
             with st.form("admin_pin_form", clear_on_submit=True):
                 pin_in = st.text_input("PIN", type="password",
                                         key="admin_pin_input")
@@ -245,26 +245,26 @@ def _render_admin_tools() -> None:
     st.markdown(":material/admin_panel_settings: **Admin tools** (PIN unlocked)")
     _tool_cols = st.columns([2, 2, 6])
     with _tool_cols[0]:
-        if st.button("Clear all caches", key="clear_caches",
+        if st.button("Clear cache", key="clear_caches",
                       icon=":material/cleaning_services:", width="stretch",
-                      help="Wipe @st.cache_data + @st.cache_resource. "
-                           "Next page load will refetch everything fresh."):
+                      help="The next page will be slower. "
+                           "It loads everything again."):
             try:
                 st.cache_data.clear()
                 st.cache_resource.clear()
-                st.success("Caches cleared. Open Today to refetch.")
+                st.success("Cache cleared.")
             except Exception as e:
-                st.error(f"Could not clear caches: {e}")
+                st.error(f"Could not clear the cache: {e}")
     with _tool_cols[1]:
         if st.button("Retrain models", key="retrain_models",
                       icon=":material/model_training:", width="stretch",
-                      help="Wipe Streamlit's cache_resource. Next page load "
-                           "will retrain the XGBoost bundle from scratch."):
+                      help="The next page will be slower. "
+                           "It trains the models again."):
             try:
                 st.cache_resource.clear()
-                st.success("Model cache cleared. Next page load will retrain.")
+                st.success("Done. The models train again on the next page.")
             except Exception as e:
-                st.error(f"Could not clear model cache: {e}")
+                st.error(f"Could not reset the models: {e}")
 
 
 def main() -> None:
@@ -295,21 +295,21 @@ def main() -> None:
     cards_data = [
         ("pages/1_Today.py", ":material/dashboard:",
          t("nav_today"),
-         ("التوقع اليومي · ما تم تحصيله الآن · أهم مؤشرات اليوم."
+         ("توقع اليوم وما وصل حتى الآن."
           if is_ar else
-          "Today's forecast, what's been collected so far, key daily KPIs."),
+          "Today's forecast and what came in so far."),
          TOKENS["primary"]),
         ("pages/3_Assistant.py", ":material/auto_awesome:",
          ("المساعد الذكي" if is_ar else "AI Assistant"),
-         ("اسأل عن أي شيء يخص التبرعات. الإجابات مبنية على البيانات الحيّة."
+         ("اسأل عن التبرعات، والإجابات من بيانات اللوحة."
           if is_ar else
-          "Ask anything about donations. Answers grounded on live data."),
+          "Ask about the donations in this dashboard."),
          TOKENS["amber"]),
         ("pages/4_Upload.py", ":material/upload_file:",
          ("رفع وتنبؤ" if is_ar else "Upload & Predict"),
-         ("ارفع بياناتك الخاصة وشاهد التنبؤ لأي قناة جديدة."
+         ("ارفع بياناتك وشاهد توقعها."
           if is_ar else
-          "Upload your own data and forecast any new channel."),
+          "Upload your own data and see its forecast."),
          TOKENS["positive"]),
     ]
     for col, (path, icon, title, sub, accent) in zip(cards, cards_data):
@@ -323,8 +323,8 @@ def main() -> None:
     # bundle retrains), so we don't want a curious visitor triggering them.
     _render_admin_tools()
 
-    # Environment status
-    with st.expander("Environment status", expanded=False):
+    # Settings check
+    with st.expander("Settings check", expanded=False):
         rows = [
             ("METABASE_URL", bool(config.METABASE_URL)),
             ("METABASE_USERNAME", bool(config.METABASE_USERNAME)),
@@ -347,7 +347,7 @@ def main() -> None:
     timings = st.session_state.get("prewarm_timings") or {}
     if timings:
         with st.expander(
-            f"Startup pre-warm — {sum(timings.values()):.1f}s total",
+            f"Start-up time: {sum(timings.values()):.1f}s",
             expanded=False,
             icon=":material/bolt:",
         ):

@@ -14,7 +14,7 @@ Strategy
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Optional
@@ -81,6 +81,8 @@ def metabase_session(force: bool = False) -> Optional[str]:
 @st.cache_data(ttl=60, show_spinner=False)
 def metabase_status() -> tuple[bool, str]:
     """Lightweight health check, cached for 60s to avoid hammering /api/session."""
+    if not config.METABASE_URL:
+        return False, "Not set up. Showing sample data."
     token = metabase_session()
     if token is None:
         cache = _session_cache()
@@ -253,6 +255,16 @@ def _clean_new_website(raw: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Old website (legacy Excel / parquet)
 # ---------------------------------------------------------------------------
+def _sample_history() -> pd.DataFrame:
+    """Synthetic history up to yesterday in Cairo, so the demo never goes stale."""
+    from data.demo.generate import history
+
+    yesterday = pd.Timestamp.now(tz=config.CAIRO_TZ).date() - timedelta(days=1)
+    df = pd.DataFrame(history(yesterday), columns=["date", "amount_egp"])
+    df["date"] = pd.to_datetime(df["date"])
+    return df
+
+
 @st.cache_data(ttl=config.TTL_RAW_DATA, show_spinner=False)
 def load_old_website() -> pd.DataFrame:
     """Return daily-aggregated frame from the legacy old-website source.
@@ -260,6 +272,10 @@ def load_old_website() -> pd.DataFrame:
     Order of preference: cached parquet -> Excel -> CSV. Returns empty df if
     nothing is found (the new app still works, just with less history).
     """
+    src = config.OLD_DATA_PATH if config.OLD_DATA_PATH.exists() else config.OLD_DATA_SHEET
+    if src.parent.name == "demo":
+        return _sample_history()
+
     p = config.OLD_CACHE_PATH
     if p.exists() and p.suffix == ".parquet":
         try:
@@ -267,7 +283,6 @@ def load_old_website() -> pd.DataFrame:
         except Exception:
             pass
 
-    src = config.OLD_DATA_PATH if config.OLD_DATA_PATH.exists() else config.OLD_DATA_SHEET
     if not src.exists():
         return pd.DataFrame(columns=["date", "amount_egp"])
     try:

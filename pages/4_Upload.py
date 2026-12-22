@@ -41,7 +41,7 @@ from utils.styles import apply_global_styles, section_header
 # ---------------------------------------------------------------------------
 # Page setup
 # ---------------------------------------------------------------------------
-st.set_page_config(page_title="FoodBank · Upload", page_icon=":material/upload_file:",
+st.set_page_config(page_title="Upload · Donations Forecast", page_icon=":material/upload_file:",
                    layout="wide")
 apply_global_styles()
 apply_rtl()

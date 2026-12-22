@@ -25,7 +25,7 @@ from utils.i18n import apply_rtl, get_lang, lang_toggle, program_name_col, t
 from utils.styles import apply_global_styles, TOKENS
 
 
-st.set_page_config(page_title="FoodBank · Assistant", page_icon=":material/forum:", layout="wide")
+st.set_page_config(page_title="Assistant · Donations Forecast", page_icon=":material/forum:", layout="wide")
 apply_global_styles()
 apply_rtl()
 
@@ -360,8 +360,8 @@ if key_works:
 
     model_label = {"openai": "GPT-4o mini",
                     "anthropic": "Claude Sonnet 4.5"}.get(provider, "—")
-    st.caption(f"Zaki · your FoodBank AI assistant · grounded on live donation "
-                f"data · powered by {model_label}")
+    st.caption(f"Zaki answers from the data in this dashboard. "
+                f"Model: {model_label}")
     st.markdown(f"**{t('suggested_questions')}**")
     suggested = SUGGESTED_AR if get_lang() == "ar" else SUGGESTED_EN
     cols = st.columns(len(suggested))

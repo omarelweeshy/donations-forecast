@@ -1,14 +1,13 @@
 """Synthetic donations history generator for the portfolio demo.
 
-Produces `oldweb.csv` in this folder — a clean, realistic-looking but
-entirely fake 3-year daily donations history. The app's data loader reads
-from here when `data/raw/` is empty, so anyone cloning the repo can
-`streamlit run Home.py` and see the dashboard with believable demo data.
+Makes a fake daily donations history from 2023 up to any day. When `data/raw/`
+is empty, the data loader calls `history()` so the sample always ends yesterday.
+Running this file writes the same numbers to `oldweb.csv`.
 
 The shape includes:
   * upward annual drift (~10% YoY growth)
   * weekly seasonality (Fri/Sat boost)
-  * Ramadan ramp (March each year)
+  * Ramadan ramp
   * Eid week spikes
   * mild noise
 
@@ -16,7 +15,7 @@ Run:
     python data/demo/generate.py
 
 Deterministic — seed=42 — so re-running gives identical output and the repo
-diff stays clean.
+diff only grows by the new days.
 """
 
 from __future__ import annotations
@@ -31,9 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).parent
 OUT_PATH = HERE / "oldweb.csv"
 
-# Span: 3 full years + current YTD
 START = date(2023, 1, 1)
-END   = date(2026, 6, 2)
 
 # Loose calendar for synthetic Ramadan + Eid Al-Adha windows (real dates
 # shift each Gregorian year, but exact accuracy doesn't matter for fake data).
@@ -42,12 +39,16 @@ RAMADAN_RANGES = [
     (date(2024, 3, 10), date(2024, 4,  9)),
     (date(2025, 2, 28), date(2025, 3, 30)),
     (date(2026, 2, 17), date(2026, 3, 19)),
+    (date(2027, 2,  8), date(2027, 3,  9)),
+    (date(2028, 1, 28), date(2028, 2, 26)),
 ]
 EID_ADHA_DAYS = {
     2023: date(2023, 6, 28),
     2024: date(2024, 6, 16),
     2025: date(2025, 6,  6),
     2026: date(2026, 5, 27),
+    2027: date(2027, 5, 16),
+    2028: date(2028, 5,  5),
 }
 
 
@@ -109,13 +110,16 @@ def daily_amount(d: date, rng: random.Random) -> int:
     return max(20_000, int(base))
 
 
-def main() -> None:
+def history(end: date) -> list[tuple[date, int]]:
+    """One (day, amount) pair per day from START to `end`. Same numbers every time."""
     rng = random.Random(42)
+    days = (START + timedelta(days=i) for i in range((end - START).days + 1))
+    return [(d, daily_amount(d, rng)) for d in days]
+
+
+def main() -> None:
     rows = [("date", "amount_egp")]
-    d = START
-    while d <= END:
-        rows.append((d.isoformat(), str(daily_amount(d, rng))))
-        d += timedelta(days=1)
+    rows += [(d.isoformat(), str(a)) for d, a in history(date.today() - timedelta(days=1))]
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT_PATH, "w", newline="", encoding="utf-8") as f:
