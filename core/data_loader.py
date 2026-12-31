@@ -1,29 +1,27 @@
-"""Data ingestion: Metabase Q117 (new website) + old-website Excel/parquet.
+"""Where the donations come from.
 
-Strategy
---------
-* New website: hit Metabase question 117 over CSV. The new SQL pre-computes
-  `final_amount_egp` so we use it directly.
-* Old website: read from the legacy Excel / cached parquet shipped in
-  ../data/raw and ../data/cache. Treat it as read-only history.
-* Both are concatenated for daily aggregation. New website also keeps the
-  raw transaction-level frame for per-program / per-channel pages.
-* If Metabase is unreachable we fall back to the most recent cached CSV at
-  NEW_DOWNLOAD_PATH so the app stays usable offline.
+* Live feed: Metabase question 117, one row per donation (optional).
+* History: `old_website.xlsx` or `oldweb.csv` in `data/raw/` (optional).
+* Neither: made-up sample data that always ends yesterday.
+
+If Metabase cannot be reached, the last download is used.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import logging
+import time
 from io import StringIO
 from pathlib import Path
-from typing import Optional
 
 import pandas as pd
 import requests
 import streamlit as st
 
 from . import config
+from .tables import clean, parse_amounts, read_table
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -31,18 +29,13 @@ from . import config
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
 def _session_cache() -> dict:
-    """Single shared session-token cache. Keyed by (url, user) so credential
-    changes invalidate cleanly. Use clear_session() to force a re-auth."""
+    """The Metabase login, shared by everyone who has the page open."""
     return {}
 
 
-def metabase_session(force: bool = False) -> Optional[str]:
-    """Return a session token, reusing the cached one when possible.
-
-    Without caching, every page render would POST /api/session — Metabase
-    rate-limits this and locks the IP out for ~10 minutes after a handful of
-    failed attempts. We cache the token for the process lifetime and only
-    re-auth when the caller forces it or the token has been cleared.
+def metabase_session(force: bool = False) -> str | None:
+    """A login token. One login is reused, because Metabase locks an address
+    out for about ten minutes after a few failed ones.
     """
     if not (config.METABASE_URL and config.METABASE_USERNAME and config.METABASE_PASSWORD):
         return None
@@ -64,50 +57,34 @@ def metabase_session(force: bool = False) -> Optional[str]:
             cache[key] = tok
             cache["last_error"] = ""
             return tok
-        # Surface server-side messages (e.g. rate-limit text) to the status UI
-        msg = ""
-        try:
-            errs = r.json().get("errors", {})
-            msg = "; ".join(f"{k}: {v}" for k, v in errs.items()) or r.text[:200]
-        except Exception:
-            msg = r.text[:200]
-        cache["last_error"] = f"HTTP {r.status_code} — {msg}"
+        # The details go to the log. Visitors only learn that the login failed.
+        log.warning("Metabase login failed: HTTP %s %s", r.status_code, r.text[:200])
+        cache["last_error"] = "metabase_login_failed"
         return None
-    except Exception as e:
-        cache["last_error"] = f"connection error: {e}"
+    except requests.RequestException as e:
+        log.warning("Metabase cannot be reached: %s", e)
+        cache["last_error"] = "metabase_unreachable"
         return None
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def metabase_status() -> tuple[bool, str]:
-    """Lightweight health check, cached for 60s to avoid hammering /api/session."""
+    """(connected, wording key). Kept for a minute so pages do not log in again and again."""
     if not config.METABASE_URL:
-        return False, "Not set up. Showing sample data."
-    token = metabase_session()
-    if token is None:
-        cache = _session_cache()
-        return False, cache.get("last_error") or "Cannot authenticate with Metabase."
-    return True, "Connected."
+        return False, "own_data" if history_file() else "sample_data"
+    if metabase_session() is None:
+        return False, _session_cache().get("last_error") or "metabase_login_failed"
+    return True, "metabase_connected"
 
 
 def clear_session() -> None:
-    """Drop the cached token + status. Call after rotating credentials."""
-    try:
-        _session_cache().clear()
-    except Exception:
-        pass
-    try:
-        metabase_status.clear()
-    except Exception:
-        pass
+    """Forget the login, so the next page logs in again."""
+    _session_cache().clear()
+    metabase_status.clear()
 
 
-def fetch_question_csv(question_id: int = config.QUESTION_ID, token: Optional[str] = None) -> Optional[pd.DataFrame]:
-    """Pull a Metabase question as CSV. Caches a copy to NEW_DOWNLOAD_PATH on success.
-
-    Token is reused across calls via _session_cache(); only a 401 triggers
-    a single re-auth attempt.
-    """
+def fetch_question_csv(question_id: int = config.QUESTION_ID, token: str | None = None) -> pd.DataFrame | None:
+    """A Metabase question as a table. Keeps a copy at LIVE_CSV_PATH."""
     token = token or metabase_session()
     if token is None:
         return None
@@ -115,108 +92,70 @@ def fetch_question_csv(question_id: int = config.QUESTION_ID, token: Optional[st
     try:
         r = requests.post(url, headers={"X-Metabase-Session": token}, timeout=120)
         if r.status_code == 401:
-            # Token expired — clear cache and try once more.
+            # The login ran out. Try once more with a new one.
             clear_session()
             token = metabase_session(force=True)
             if token is None:
                 return None
             r = requests.post(url, headers={"X-Metabase-Session": token}, timeout=120)
         r.raise_for_status()
-        # CRITICAL: decode the raw bytes as UTF-8 explicitly. If we let
-        # requests use the response charset (often falls back to ISO-8859-1
-        # when the server omits it), Arabic city / program names come out as
-        # mojibake like "Ø§ÙØ¯Ø§Ø´ÙÙØ©" because UTF-8 bytes get read as Latin-1.
+        # Metabase does not always name the encoding, and a guess turns Arabic names into garbage
         csv_text = r.content.decode("utf-8", errors="replace")
-        config.NEW_DOWNLOAD_PATH.write_bytes(r.content)
+        config.LIVE_CSV_PATH.write_bytes(r.content)
         return pd.read_csv(StringIO(csv_text), low_memory=False)
-    except Exception:
+    except Exception as e:
+        log.warning("The Metabase download failed: %s", e)
         return None
-
-
-# ---------------------------------------------------------------------------
-# Numeric cleaner used by both sources
-# ---------------------------------------------------------------------------
-def _to_numeric(s: pd.Series) -> pd.Series:
-    if s.dtype.kind in "biufc":
-        return pd.to_numeric(s, errors="coerce")
-    return pd.to_numeric(
-        s.astype(str).str.replace(",", "", regex=False),
-        errors="coerce",
-    )
 
 
 def _normalise_cols(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
+    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
     return df
 
 
 # ---------------------------------------------------------------------------
-# New website (Metabase Q117) loader
+# Live feed
 # ---------------------------------------------------------------------------
-_NEW_PARQUET_PATH = config.CACHE_DIR / "new_website_clean.parquet"
-_PARQUET_MAX_AGE_SECONDS = config.TTL_RAW_DATA  # 1 hour
-
-
-def _parquet_is_fresh() -> bool:
-    """True when the parquet snapshot exists and is younger than the TTL."""
-    if not _NEW_PARQUET_PATH.exists():
-        return False
-    import time
-    age = time.time() - _NEW_PARQUET_PATH.stat().st_mtime
-    return age < _PARQUET_MAX_AGE_SECONDS
+def _age(path: Path) -> float:
+    return time.time() - path.stat().st_mtime if path.exists() else float("inf")
 
 
 @st.cache_data(ttl=config.TTL_RAW_DATA, show_spinner=False)
-def load_new_website(force_refresh: bool = False) -> pd.DataFrame:
-    """Return cleaned transaction-level frame from Q117. Empty df on failure.
+def load_new_website() -> pd.DataFrame:
+    """One clean row per donation. Empty without a live feed.
 
-    Load strategy:
-      1. If a fresh parquet snapshot (< TTL old) exists, read it directly —
-         this is the fast path on Streamlit restart (sub-second).
-      2. Otherwise hit Metabase, clean, and persist a fresh parquet for next
-         time.
-      3. Fall back to the on-disk CSV if Metabase fails.
-
-    force_refresh=True skips the parquet shortcut and re-fetches.
+    A copy younger than an hour is used as it is, so a restart is quick.
+    refresh() deletes that copy.
     """
-    if not force_refresh and _parquet_is_fresh():
+    copy = config.LIVE_CACHE_PATH
+    if _age(copy) < config.TTL_RAW_DATA:
         try:
-            return pd.read_parquet(_NEW_PARQUET_PATH)
-        except Exception:
-            pass  # corrupt parquet — fall through to refetch
+            return pd.read_parquet(copy)
+        except Exception as e:
+            log.warning("The saved copy cannot be read, downloading again: %s", e)
 
-    df: Optional[pd.DataFrame] = None
-    if not force_refresh or not _parquet_is_fresh():
-        df = fetch_question_csv()
-    if df is None and config.NEW_DOWNLOAD_PATH.exists():
+    df = fetch_question_csv()
+    if df is None and config.LIVE_CSV_PATH.exists():
         try:
-            df = pd.read_csv(config.NEW_DOWNLOAD_PATH, low_memory=False, encoding="utf-8")
-        except Exception:
-            df = None
+            df = pd.read_csv(config.LIVE_CSV_PATH, low_memory=False, encoding="utf-8")
+        except Exception as e:
+            log.warning("The last download cannot be read: %s", e)
     if df is None or df.empty:
-        # Last-resort: serve stale parquet if it exists, even if past TTL
-        if _NEW_PARQUET_PATH.exists():
-            try:
-                return pd.read_parquet(_NEW_PARQUET_PATH)
-            except Exception:
-                pass
         return pd.DataFrame()
 
     cleaned = _clean_new_website(df)
-    # Persist the CLEAN frame as parquet for the next restart
-    try:
-        if not cleaned.empty:
-            cleaned.to_parquet(_NEW_PARQUET_PATH, index=False)
-    except Exception:
-        pass
+    if not cleaned.empty:
+        try:
+            cleaned.to_parquet(copy, index=False)
+        except Exception as e:
+            log.warning("Could not save a copy: %s", e)
     return cleaned
 
 
 def _clean_new_website(raw: pd.DataFrame) -> pd.DataFrame:
     df = _normalise_cols(raw)
 
-    # Find the date column. Q117 returns "date"; tolerate "created_at".
     date_col = next((c for c in ("date", "created_at", "donation_date") if c in df.columns), None)
     if date_col is None:
         return pd.DataFrame()
@@ -226,15 +165,14 @@ def _clean_new_website(raw: pd.DataFrame) -> pd.DataFrame:
     df["date"] = df["date_parsed"].dt.tz_convert(config.CAIRO_TZ).dt.tz_localize(None)
     df["date_only"] = df["date"].dt.date
 
-    # Status filter: keep only "S" (successful)
+    # "S" means the payment went through
     if "status" in df.columns:
         df = df[df["status"].astype(str).str.upper() == "S"]
 
-    # Use the pre-computed final_amount_egp directly per the new spec.
     if "final_amount_egp" in df.columns:
-        df["final_amount_egp"] = _to_numeric(df["final_amount_egp"])
-    elif "amount_egp" in df.columns:  # backward-compat fallback
-        df["final_amount_egp"] = _to_numeric(df["amount_egp"])
+        df["final_amount_egp"] = parse_amounts(df["final_amount_egp"])
+    elif "amount_egp" in df.columns:
+        df["final_amount_egp"] = parse_amounts(df["amount_egp"])
     else:
         return pd.DataFrame()
 
@@ -253,186 +191,108 @@ def _clean_new_website(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Old website (legacy Excel / parquet)
+# History
 # ---------------------------------------------------------------------------
+def history_file() -> Path | None:
+    """Your own file in data/raw/, or None. Looked up each time, so no restart is needed."""
+    return next((p for p in config.HISTORY_FILES if p.exists()), None)
+
+
+def is_sample() -> bool:
+    """True while everything on screen is made up."""
+    return not config.METABASE_URL and history_file() is None and not config.LIVE_CSV_PATH.exists()
+
+
 def _sample_history() -> pd.DataFrame:
-    """Synthetic history up to yesterday in Cairo, so the demo never goes stale."""
+    """Made-up history up to yesterday in Cairo, so the demo never goes stale."""
     from data.demo.generate import history
 
-    yesterday = pd.Timestamp.now(tz=config.CAIRO_TZ).date() - timedelta(days=1)
-    df = pd.DataFrame(history(yesterday), columns=["date", "amount_egp"])
+    df = pd.DataFrame(history((config.cairo_today() - pd.Timedelta(days=1)).date()), columns=["date", "amount_egp"])
     df["date"] = pd.to_datetime(df["date"])
     return df
 
 
 @st.cache_data(ttl=config.TTL_RAW_DATA, show_spinner=False)
 def load_old_website() -> pd.DataFrame:
-    """Return daily-aggregated frame from the legacy old-website source.
-
-    Order of preference: cached parquet -> Excel -> CSV. Returns empty df if
-    nothing is found (the new app still works, just with less history).
-    """
-    src = config.OLD_DATA_PATH if config.OLD_DATA_PATH.exists() else config.OLD_DATA_SHEET
-    if src.parent.name == "demo":
-        return _sample_history()
-
-    p = config.OLD_CACHE_PATH
-    if p.exists() and p.suffix == ".parquet":
-        try:
-            return pd.read_parquet(p)
-        except Exception:
-            pass
-
-    if not src.exists():
-        return pd.DataFrame(columns=["date", "amount_egp"])
+    """History as [date, amount_egp]. Sample data when there is no file and no live feed."""
+    empty = pd.DataFrame(columns=["date", "amount_egp"])
+    path = history_file()
+    if path is None:
+        return _sample_history() if is_sample() else empty
     try:
-        if src.suffix.lower() in (".xlsx", ".xls"):
-            df = pd.read_excel(src)
-        else:
-            df = pd.read_csv(src)
-    except Exception:
-        return pd.DataFrame(columns=["date", "amount_egp"])
-
-    df = _normalise_cols(df)
-    rename = {"created_at": "date", "total_amount": "amount_egp"}
-    df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns})
-    if "date" not in df.columns or "amount_egp" not in df.columns:
-        return pd.DataFrame(columns=["date", "amount_egp"])
-
-    if "status" in df.columns:
+        df = _normalise_cols(read_table(path.name, path.read_bytes()))
+    except (ValueError, OSError) as e:
+        log.error("%s cannot be read: %s", path.name, e)
+        return empty
+    df = df.rename(columns={old: new for old, new in {"created_at": "date", "total_amount": "amount_egp"}.items()
+                            if old in df.columns and new not in df.columns})
+    if not {"date", "amount_egp"} <= set(df.columns):
+        log.error("%s needs a 'date' and an 'amount_egp' column, it has: %s", path.name, ", ".join(df.columns))
+        return empty
+    if "status" in df.columns:  # 1 means the payment went through
         df = df[pd.to_numeric(df["status"], errors="coerce") == 1]
-
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df = df.dropna(subset=["date"])
-    df["amount_egp"] = _to_numeric(df["amount_egp"])
-    df = df[df["amount_egp"].notna() & (df["amount_egp"] > 0)]
-
-    # Cache the cleaned version as parquet for next time
-    try:
-        df[["date", "amount_egp"]].to_parquet(config.OLD_CACHE_PATH, index=False)
-    except Exception:
-        pass
-
-    return df[["date", "amount_egp"]].reset_index(drop=True)
+    result = clean(df, "date", "amount_egp")
+    if result.bad_dates or result.bad_amounts:
+        log.warning("%s: left out %d rows without a real date and %d without an amount",
+                    path.name, result.bad_dates, result.bad_amounts)
+    return result.rows.rename(columns={"amount": "amount_egp"})
 
 
 # ---------------------------------------------------------------------------
-# Combined daily frame (single source of truth for the model)
+# One row per day
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=config.TTL_RAW_DATA, show_spinner=False)
-def load_daily(force_refresh: bool = False) -> pd.DataFrame:
-    """Concatenate old + new sources, aggregate to one row per day, gap-fill,
-    apply KNOWN_ACTUALS patches. Schema: [date, total_donations_egp, donations_count].
+def load_daily() -> pd.DataFrame:
+    """date, total_donations_egp, donations_count. One row per day, no holes.
+
+    History counts before MIGRATION_DATE_TS and the live feed from that day on.
+    The two overlap by months, and adding both would count those days twice.
     """
-    new_tx = load_new_website(force_refresh=force_refresh)
-    old_daily = load_old_website()
+    columns = ["date", config.TARGET_RAW, "donations_count"]
+    live, old = load_new_website(), load_old_website()
+    parts = []
+    if not live.empty:
+        days = pd.to_datetime(live["date_only"])
+        parts.append(pd.DataFrame({"date": days, "amount_egp": live["final_amount_egp"]})[days >= config.MIGRATION_DATE_TS])
+        old = old[pd.to_datetime(old["date"]) < config.MIGRATION_DATE_TS]
+    if not old.empty:
+        parts.append(old[["date", "amount_egp"]])
+    if not parts:
+        return pd.DataFrame(columns=columns)
 
-    import logging
-    _log = logging.getLogger(__name__)
-
-    # Enforce a clean migration cut: old Excel is authoritative BEFORE
-    # MIGRATION_DATE_TS, Q117 is authoritative ON OR AFTER it. Without this,
-    # ~150 days of overlap silently double-count in the groupby below. We
-    # trim each source to its half of the timeline and report what we
-    # dropped, so the cut is auditable.
-    mig = config.MIGRATION_DATE_TS
-
-    frames = []
-    if not new_tx.empty:
-        n = new_tx.copy()
-        n["date"] = pd.to_datetime(n["date_only"]).dt.normalize()
-        before_n = len(n)
-        n = n[n["date"] >= mig]
-        dropped_new = before_n - len(n)
-        if dropped_new:
-            _log.info(
-                "Dropped %d Q117 rows dated before migration cut %s "
-                "(those dates are owned by the old-website Excel).",
-                dropped_new, mig.date(),
-            )
-        frames.append(n[["date", "final_amount_egp"]].rename(
-            columns={"final_amount_egp": "amount_egp"}
-        ))
-    if not old_daily.empty:
-        o = old_daily.copy()
-        o["date"] = pd.to_datetime(o["date"]).dt.normalize()
-        # Only trim the old source if Q117 is available — otherwise let it
-        # cover the full timeline. (In the bundled demo there is no Q117, so
-        # the synthetic CSV needs to flow through to the current date.)
-        if not new_tx.empty:
-            before_o = len(o)
-            o = o[o["date"] < mig]
-            dropped_old = before_o - len(o)
-            if dropped_old:
-                _log.info(
-                    "Dropped %d old-website rows dated on or after migration cut "
-                    "%s (those dates are owned by Q117).",
-                    dropped_old, mig.date(),
-                )
-        # Old data may already be daily-aggregated or transaction-level; we
-        # handle both via the groupby below.
-        frames.append(o[["date", "amount_egp"]])
-
-    if not frames:
-        return pd.DataFrame(columns=["date", "total_donations_egp", "donations_count"])
-
-    all_tx = pd.concat(frames, ignore_index=True)
-    all_tx["date"] = pd.to_datetime(all_tx["date"]).dt.normalize()
-
-    daily = all_tx.groupby("date").agg(
-        total_donations_egp=("amount_egp", "sum"),
-        donations_count=("amount_egp", "count"),
-    ).reset_index().sort_values("date")
-
-    # Gap-fill: ensure every calendar day between min and max exists.
-    if not daily.empty:
-        full = pd.date_range(daily["date"].min(), daily["date"].max(), freq="D")
-        daily = daily.set_index("date").reindex(full).rename_axis("date").reset_index()
-        daily["total_donations_egp"] = daily["total_donations_egp"].fillna(0)
-        daily["donations_count"] = daily["donations_count"].fillna(0).astype(int)
-
-    # Apply admin patches (KNOWN_ACTUALS)
-    patches = config.load_known_actuals()
-    if patches:
-        for iso, val in patches.items():
-            try:
-                ts = pd.Timestamp(iso).normalize()
-            except Exception:
-                continue
-            mask = daily["date"] == ts
-            if mask.any():
-                daily.loc[mask, "total_donations_egp"] = float(val)
-            else:
-                daily = pd.concat(
-                    [daily, pd.DataFrame({"date": [ts], "total_donations_egp": [float(val)], "donations_count": [0]})],
-                    ignore_index=True,
-                ).sort_values("date").reset_index(drop=True)
-
-    return daily
+    everything = pd.concat(parts, ignore_index=True)
+    amounts = everything.groupby(pd.to_datetime(everything["date"]).dt.normalize())["amount_egp"]
+    daily = pd.DataFrame({config.TARGET_RAW: amounts.sum(), "donations_count": amounts.count()})
+    # Days corrected by hand
+    for iso, value in config.load_known_actuals().items():
+        day = pd.to_datetime(iso, errors="coerce")
+        if pd.notna(day):
+            daily.loc[day.normalize(), config.TARGET_RAW] = float(value)
+    if daily.empty:
+        return pd.DataFrame(columns=columns)
+    daily = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D")).fillna(0)
+    daily["donations_count"] = daily["donations_count"].astype(int)
+    return daily.rename_axis("date").reset_index()[columns]
 
 
 # ---------------------------------------------------------------------------
-# Helpers used by Today's dashboard
+# Today
 # ---------------------------------------------------------------------------
-@st.cache_data(ttl=300, show_spinner=False)  # 5-min TTL for live counter
-def today_so_far() -> tuple[float, int]:
-    """Sum of today's successful donations (Cairo date) and transaction count.
+@st.cache_data(ttl=300, show_spinner=False)
+def today_so_far() -> tuple[float, int] | None:
+    """(EGP, donations) since midnight in Cairo. None when nothing feeds the page live."""
+    if is_sample():
+        from data.demo.generate import so_far
 
-    Pulled live from the most recent Q117 fetch — uses the cached file if the
-    network call already happened this session.
-    """
+        return so_far(config.cairo_now())
     new_tx = load_new_website()
     if new_tx.empty:
-        return 0.0, 0
-    today_cairo = pd.Timestamp.now(tz=config.CAIRO_TZ).date()
-    mask = new_tx["date_only"] == today_cairo
-    rows = new_tx[mask]
-    return float(rows["final_amount_egp"].sum()), int(len(rows))
+        return None
+    rows = new_tx[pd.to_datetime(new_tx["date_only"]) == config.cairo_today()]
+    return float(rows["final_amount_egp"].sum()), len(rows)
 
 
-def clear_all_caches() -> None:
-    """Wipe Streamlit's @st.cache_data layer. Used by page 11 'refresh' button."""
+def refresh() -> None:
+    """Forget everything that was loaded, so the next page reads the source again."""
+    config.LIVE_CACHE_PATH.unlink(missing_ok=True)
     st.cache_data.clear()
-
-
-

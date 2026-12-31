@@ -1,225 +1,154 @@
-"""Model training: historical (Cell 12) + adaptive (Cell 14) XGBoost models.
+"""Trains the two XGBoost models and keeps them for the day.
 
-Both share the same hyperparameters and feature list. The historical model
-uses TRAIN_END as the wall; the adaptive model trains on all data up to
-yesterday with a 30-day validation tail.
-
-Trained artefacts are pickled to data/cache/models.pkl so warm starts are
-near-instant. Page 11's 'Force retrain' button deletes the pickle.
+* `adaptive` makes the forecasts. It learns from everything up to a month ago
+  and uses the last 30 days to decide when to stop.
+* `past` stops at the end of last year. It is only used to show how well this
+  year would have been predicted, so it must never see this year.
 """
 
 from __future__ import annotations
 
+import logging
 import pickle
 from dataclasses import dataclass, field
-from datetime import date
-from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.metrics import mean_absolute_error, mean_absolute_percentage_error
+import xgboost
 from xgboost import XGBRegressor
 
 from . import config
-from .features import compute_all_features, compute_stage_multipliers, compute_adahi_multipliers
+from .features import compute_adahi_multipliers, compute_all_features, compute_stage_multipliers
+
+log = logging.getLogger(__name__)
+
+CHECK_DAYS = 30          # the days that decide when training stops
+MIN_CHECK_DAYS = 10
+MIN_TRAIN_DAYS = 30
+FALLBACK_SIGMA = 0.25    # used when there are too few days to measure
 
 
 @dataclass
 class ModelBundle:
-    historical: Any = None
-    adaptive: Any = None
-    error_std: float = 0.0
-    error_std_ramadan: float = 0.0
+    adaptive: XGBRegressor | None = None
+    past: XGBRegressor | None = None
+    sigma: float = FALLBACK_SIGMA            # usual miss, in log units
+    sigma_ramadan: float = FALLBACK_SIGMA
     stage_mults: dict = field(default_factory=dict)
     adahi_mults: dict = field(default_factory=dict)
-    mae: float = 0.0
-    mape: float = 0.0
-    naive_mape: float = 0.0
-    trained_at: str = ""
-    features: list = field(default_factory=list)
+    trained_on: str = ""                     # the day in Cairo
+    made_with: str = ""                      # a saved model from another version is trained again
 
 
-def _filter_clean(daily: pd.DataFrame) -> pd.DataFrame:
-    return daily[daily[config.TARGET_RAW] >= config.GAP_THRESHOLD].copy()
+def _version() -> str:
+    return f"3 xgboost {xgboost.__version__} {','.join(config.FEATURES)}"
 
 
-def _fit_xgb(X_train, y_train, X_val=None, y_val=None) -> XGBRegressor:
+def fit(train: pd.DataFrame, check: pd.DataFrame | None = None) -> XGBRegressor:
     params = dict(config.XGB_PARAMS)
-    if X_val is not None and len(X_val) >= 10:
-        m = XGBRegressor(early_stopping_rounds=50, **params)
-        m.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
-    else:
-        m = XGBRegressor(**params)
-        m.fit(X_train, y_train, verbose=False)
-    return m
+    watch = {}
+    if check is not None and len(check) >= MIN_CHECK_DAYS:
+        params["early_stopping_rounds"] = 50
+        watch["eval_set"] = [(check[config.FEATURES], check[config.TARGET_LOG])]
+    model = XGBRegressor(**params)
+    model.fit(train[config.FEATURES], train[config.TARGET_LOG], verbose=False, **watch)
+    return model
 
 
-def _compute_error_stds(model, train_df: pd.DataFrame, test_df: pd.DataFrame, daily_full: pd.DataFrame, mults: dict) -> tuple[float, float]:
-    if test_df.empty:
-        return 0.0, 0.0
-    test_preds = np.maximum(np.expm1(model.predict(test_df[config.FEATURES])), 0)
-    raw_error_std = float(np.abs(test_preds - test_df[config.TARGET_RAW].values).std())
-
-    # Scale error to current donation level
-    non_ram_recent = daily_full[
-        (daily_full["is_ramadan"] == 0)
-        & (daily_full[config.TARGET_RAW] >= config.GAP_THRESHOLD)
-        & (daily_full["date"] >= daily_full["date"].max() - pd.Timedelta(days=120))
-    ].tail(60)
-    if len(non_ram_recent) >= 20:
-        current_level = non_ram_recent[config.TARGET_RAW].mean()
-    else:
-        current_level = daily_full[
-            daily_full["date"] >= daily_full["date"].max() - pd.Timedelta(days=30)
-        ][config.TARGET_RAW].mean() or 1.0
-
-    test_level = train_df[config.TARGET_RAW].tail(30).mean() or current_level or 1.0
-    scale_ratio = max(current_level / test_level, 1.0)
-    error_std = raw_error_std * scale_ratio
-
-    test_ram = test_df[test_df["is_ramadan"] == 1]
-    if len(test_ram) >= 5:
-        ram_preds = np.maximum(np.expm1(model.predict(test_ram[config.FEATURES])), 0)
-        error_std_ramadan = float(np.abs(ram_preds - test_ram[config.TARGET_RAW].values).std()) * scale_ratio
-    else:
-        worst_stage = max(mults.get("s1", 1.0), mults.get("s2", 1.0), mults.get("s3", 1.0))
-        error_std_ramadan = error_std * worst_stage * 0.5
-
-    return float(error_std), float(error_std_ramadan)
+def usual_miss(model: XGBRegressor, days: pd.DataFrame) -> float:
+    """Root mean square miss in log units. 0.2 means about 20% off."""
+    miss = days[config.TARGET_LOG].to_numpy() - model.predict(days[config.FEATURES])
+    return float(np.sqrt(np.mean(miss**2)))
 
 
-def train_models(daily: pd.DataFrame, force: bool = False) -> ModelBundle:
-    """Train both models from the daily frame. Returns a ModelBundle.
+def _fit_up_to(days: pd.DataFrame, last_day: pd.Timestamp) -> tuple[XGBRegressor | None, pd.DataFrame]:
+    """A model that knows nothing after `last_day`, and the days it was checked on."""
+    known = days[days["date"] <= last_day]
+    first_check_day = last_day - pd.Timedelta(days=CHECK_DAYS - 1)
+    train, check = known[known["date"] < first_check_day], known[known["date"] >= first_check_day]
+    if len(train) < MIN_TRAIN_DAYS:
+        train, check = known, known.tail(0)
+    if len(train) < MIN_TRAIN_DAYS:
+        return None, check
+    return fit(train, check), check
 
-    daily: schema [date, total_donations_egp, donations_count]
-    force: ignore the cached pickle and retrain from scratch
-    """
-    daily_feat_full = compute_all_features(daily)
-    daily_clean_full = _filter_clean(daily_feat_full).dropna(subset=config.FEATURES).reset_index(drop=True)
-    if daily_clean_full.empty:
+
+def usable_days(daily: pd.DataFrame, minimum: float = config.GAP_THRESHOLD) -> pd.DataFrame:
+    """Days with every feature filled in. Tiny totals are outages, not donors."""
+    days = compute_all_features(daily)
+    return days[days[config.TARGET_RAW] >= minimum].dropna(subset=config.FEATURES).reset_index(drop=True)
+
+
+def train_models(daily: pd.DataFrame, today: pd.Timestamp | None = None) -> ModelBundle:
+    today = today if today is not None else config.cairo_today()
+    days = usable_days(daily)
+    adaptive, check = _fit_up_to(days, today - pd.Timedelta(days=1))
+    if adaptive is None:
         return ModelBundle()
+    past, _ = _fit_up_to(days, pd.Timestamp(f"{today.year - 1}-12-31"))
 
-    # ----- Historical -----
-    train_end_ts = pd.Timestamp(config.TRAIN_END)
-    train_start_ts = (
-        pd.Timestamp(config.TRAIN_START) if config.TRAIN_START else daily_clean_full["date"].min()
-    )
-    train = daily_clean_full[daily_clean_full["date"].between(train_start_ts, train_end_ts)]
-    test = daily_clean_full[daily_clean_full["date"] > train_end_ts]
-    has_test = len(test) >= 10
+    normal = check[check["is_ramadan"] == 0]
+    sigma = usual_miss(adaptive, normal) if len(normal) >= MIN_CHECK_DAYS else FALLBACK_SIGMA
+    this_ramadan = days[(days["is_ramadan"] == 1) & (days["date"].dt.year == today.year)]
+    enough = past is not None and len(this_ramadan) >= MIN_CHECK_DAYS
+    sigma_ramadan = usual_miss(past, this_ramadan) if enough else sigma * 1.5
 
-    historical = _fit_xgb(
-        train[config.FEATURES],
-        train[config.TARGET_LOG],
-        test[config.FEATURES] if has_test else None,
-        test[config.TARGET_LOG] if has_test else None,
-    )
-
-    stage_mults = compute_stage_multipliers(daily_clean_full)
-    adahi_mults = compute_adahi_multipliers(daily_clean_full)
-    error_std, error_std_ramadan = _compute_error_stds(historical, train, test, daily_clean_full, stage_mults)
-
-    # Accuracy metrics on non-spike / non-gap test days
-    mae = mape = naive_mape = 0.0
-    if has_test:
-        test_preds = np.maximum(np.expm1(historical.predict(test[config.FEATURES])), 0)
-        mae = float(mean_absolute_error(test[config.TARGET_RAW], test_preds))
-        test_normal = test[
-            (test[config.TARGET_RAW] >= config.GAP_THRESHOLD)
-            & (test[config.TARGET_RAW] <= config.SPIKE_THRESHOLD)
-        ]
-        if len(test_normal):
-            normal_preds = np.maximum(np.expm1(historical.predict(test_normal[config.FEATURES])), 0)
-            mape = float(mean_absolute_percentage_error(test_normal[config.TARGET_RAW], normal_preds) * 100)
-            naive = test_normal[config.TARGET_RAW].shift(1).bfill().values
-            naive_mape = float(mean_absolute_percentage_error(test_normal[config.TARGET_RAW], naive) * 100)
-
-    # ----- Adaptive -----
-    yesterday_ts = pd.Timestamp(date.today()) - pd.Timedelta(days=1)
-    adap_train = daily_clean_full[daily_clean_full["date"] <= yesterday_ts]
-    val_start = yesterday_ts - pd.Timedelta(days=29)
-    val = adap_train[adap_train["date"] >= val_start]
-    tr = adap_train[adap_train["date"] < val_start]
-    if len(tr) < 30:
-        # Not enough history -> use full train
-        tr, val = adap_train, adap_train.tail(0)
-    adaptive = _fit_xgb(
-        tr[config.FEATURES],
-        tr[config.TARGET_LOG],
-        val[config.FEATURES] if len(val) else None,
-        val[config.TARGET_LOG] if len(val) else None,
-    )
-
-    bundle = ModelBundle(
-        historical=historical,
+    return ModelBundle(
         adaptive=adaptive,
-        error_std=error_std,
-        error_std_ramadan=error_std_ramadan,
-        stage_mults=stage_mults,
-        adahi_mults=adahi_mults,
-        mae=mae,
-        mape=mape,
-        naive_mape=naive_mape,
-        trained_at=pd.Timestamp.now().isoformat(timespec="seconds"),
-        features=config.FEATURES,
+        past=past,
+        sigma=sigma,
+        sigma_ramadan=max(sigma_ramadan, sigma),
+        stage_mults=compute_stage_multipliers(days),
+        adahi_mults=compute_adahi_multipliers(days),
+        trained_on=today.strftime("%Y-%m-%d"),
+        made_with=_version(),
     )
-    _save_bundle(bundle)
-    return bundle
 
 
 # ---------------------------------------------------------------------------
-# Pickle persistence
+# Kept for the day: in memory, and on disk so a restart is quick
 # ---------------------------------------------------------------------------
-def _save_bundle(b: ModelBundle) -> None:
-    try:
-        config.MODEL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(config.MODEL_CACHE_PATH, "wb") as f:
-            pickle.dump(b, f)
-    except Exception:
-        pass
-
-
-def _load_bundle() -> ModelBundle | None:
+def _load(day: str) -> ModelBundle | None:
     if not config.MODEL_CACHE_PATH.exists():
         return None
     try:
         with open(config.MODEL_CACHE_PATH, "rb") as f:
-            return pickle.load(f)
-    except Exception:
+            saved = pickle.load(f)  # noqa: S301  (only _save below ever writes this file)
+        return saved if (saved.trained_on, saved.made_with) == (day, _version()) else None
+    except Exception as e:
+        log.info("The saved model is not usable, training again: %s", e)
         return None
 
 
-@st.cache_resource(show_spinner=False)
-def get_models(force: bool = False) -> ModelBundle:
-    """Public entrypoint. Loads from .pkl if fresh, otherwise trains.
+def _save(bundle: ModelBundle) -> None:
+    try:
+        with open(config.MODEL_CACHE_PATH, "wb") as f:
+            pickle.dump(bundle, f)
+    except OSError as e:
+        log.warning("Could not save the model: %s", e)
 
-    @st.cache_resource is used because XGBoost models are not picklable
-    by st.cache_data's hasher (and we don't want to re-pickle on every call).
-    """
+
+@st.cache_resource(show_spinner=False, max_entries=2)
+def _models_for(day: str) -> ModelBundle:
     from .data_loader import load_daily
 
-    if not force:
-        cached = _load_bundle()
-        if cached is not None and cached.historical is not None:
-            return cached
-
+    saved = _load(day)
+    if saved is not None:
+        return saved
     daily = load_daily()
-    if daily.empty:
-        return ModelBundle()
-    with st.spinner("Training forecast models — this happens once per day…"):
-        return train_models(daily, force=force)
+    bundle = train_models(daily) if not daily.empty else ModelBundle()
+    if bundle.adaptive is not None:
+        _save(bundle)
+    return bundle
+
+
+def get_models() -> ModelBundle:
+    """Today's models. The first call each day trains them again."""
+    return _models_for(config.cairo_today().strftime("%Y-%m-%d"))
 
 
 def clear_model_cache() -> None:
-    """Delete the pickle and reset the cache_resource — page 11 retrain button."""
-    try:
-        if config.MODEL_CACHE_PATH.exists():
-            config.MODEL_CACHE_PATH.unlink()
-    except Exception:
-        pass
-    try:
-        get_models.clear()
-    except Exception:
-        pass
+    """Forget the models, in memory and on disk, so the next page trains them again."""
+    config.MODEL_CACHE_PATH.unlink(missing_ok=True)
+    _models_for.clear()

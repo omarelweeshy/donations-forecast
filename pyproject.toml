@@ -1,0 +1,19 @@
+[tool.ruff]
+line-length = 125
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "S", "PT", "SIM", "DTZ", "RUF"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",   # Arabic text and typographic marks are meant to be there
+    "S311",                         # the sample data uses random numbers, nothing secret does
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "PT018"]
+"utils/i18n.py" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+

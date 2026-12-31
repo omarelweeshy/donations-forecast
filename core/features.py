@@ -1,13 +1,7 @@
-"""Feature engineering — direct port of notebook Cell 5 + Adahi additions.
+"""Builds what the model looks at: the calendar, past days and averages.
 
-Adds to the notebook's logic:
-    adahi_day      : 1-5 within an Adahi week, else 0
-    pre_adahi_day  : 1-N within the 10-day pre-Adahi ramp, else 0
-    is_pre_adahi   : 0/1 flag
-
-These extra features are NOT in `FEATURES` (the trained model would need
-retraining to consume them). They are used by page 3 and the Adahi multiplier
-in core/forecast.py instead.
+`config.FEATURES` lists the columns the model uses. `adahi_day` and
+`pre_adahi_day` are extra. They only feed the Eid al-Adha step in forecast.py.
 """
 
 from __future__ import annotations
@@ -34,7 +28,7 @@ def in_range(date_series: pd.Series, ranges: list[tuple[str, str]]) -> pd.Series
     return out
 
 
-def days_into_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> pd.Series:
+def days_into_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None) -> pd.Series:
     ranges = ranges or config.RAMADAN_RANGES
     d = _as_dt(date_series)
     out = pd.Series(0, index=d.index, dtype=int)
@@ -45,7 +39,7 @@ def days_into_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] = No
     return out
 
 
-def ramadan_stage(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> pd.Series:
+def ramadan_stage(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None) -> pd.Series:
     rd = days_into_ramadan(date_series, ranges)
     stage = pd.Series(0, index=rd.index, dtype=int)
     stage.loc[(rd >= 1) & (rd <= 10)] = 1
@@ -54,7 +48,7 @@ def ramadan_stage(date_series: pd.Series, ranges: list[tuple[str, str]] = None) 
     return stage
 
 
-def days_post_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> pd.Series:
+def days_post_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None) -> pd.Series:
     """0 if not in the 21-day post-Ramadan window, else 1..21."""
     ranges = ranges or config.RAMADAN_RANGES
     d = _as_dt(date_series)
@@ -67,7 +61,7 @@ def days_post_ramadan(date_series: pd.Series, ranges: list[tuple[str, str]] = No
     return out
 
 
-def days_to_eid_adha(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> pd.Series:
+def days_to_eid_adha(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None) -> pd.Series:
     """Day index inside a 10-day window starting 7 days before Adahi day 1.
 
     Returns 1..10 within the window, 0 elsewhere. (Original notebook semantics.)
@@ -84,7 +78,7 @@ def days_to_eid_adha(date_series: pd.Series, ranges: list[tuple[str, str]] = Non
     return out
 
 
-def adahi_day(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> pd.Series:
+def adahi_day(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None) -> pd.Series:
     """Day-of-Adahi (1-5) if inside the Adahi week, else 0."""
     ranges = ranges or config.EID_ADHA_RANGES
     d = _as_dt(date_series)
@@ -96,7 +90,8 @@ def adahi_day(date_series: pd.Series, ranges: list[tuple[str, str]] = None) -> p
     return out
 
 
-def pre_adahi_day(date_series: pd.Series, ranges: list[tuple[str, str]] = None, ramp_days: int = None) -> pd.Series:
+def pre_adahi_day(date_series: pd.Series, ranges: list[tuple[str, str]] | None = None,
+                  ramp_days: int | None = None) -> pd.Series:
     """Day-of-pre-Adahi-ramp (1..ramp_days) ending the day before Adahi day 1.
 
     Day 1 of the ramp = (Adahi_start - ramp_days). Day `ramp_days` = day before Adahi.
@@ -139,11 +134,11 @@ def compute_all_features(df: pd.DataFrame) -> pd.DataFrame:
     out["date"] = pd.to_datetime(out["date"])
 
     # Temporal
-    out["day_of_week"] = out["date"].dt.dayofweek
+    out["day_of_week"] = out["date"].dt.day_of_week
     out["day_of_month"] = out["date"].dt.day
     out["month"] = out["date"].dt.month
     out["week_of_year"] = out["date"].dt.isocalendar().week.astype(int)
-    out["is_weekend"] = out["date"].dt.dayofweek.isin([4, 5]).astype(int)
+    out["is_weekend"] = out["date"].dt.day_of_week.isin([4, 5]).astype(int)
 
     # Ramadan
     out["is_ramadan"] = in_range(out["date"], config.RAMADAN_RANGES)
@@ -152,7 +147,7 @@ def compute_all_features(df: pd.DataFrame) -> pd.DataFrame:
     out["post_ramadan_day"] = days_post_ramadan(out["date"])
     out["is_post_ramadan"] = (out["post_ramadan_day"] > 0).astype(int)
 
-    # Adahi (used for both the existing feature and the new page 3)
+    # Eid al-Adha
     out["is_eid_adha"] = in_range(out["date"], config.EID_ADHA_RANGES)
     out["days_to_eid"] = days_to_eid_adha(out["date"])
     out["adahi_day"] = adahi_day(out["date"])
@@ -187,90 +182,41 @@ def compute_all_features(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_features_for_date(
-    pred_date: pd.Timestamp,
-    completed_log_series: pd.Series,
-    *,
-    skip_season_flags: bool = False,
-) -> dict:
-    """Build the FEATURES dict for a single future date.
+def features_for_next_day(day: pd.Timestamp, log_series: pd.Series, season: dict) -> dict:
+    """Every feature for one day that has not happened yet.
 
-    completed_log_series: indexed by date, values = log1p(donations) for all days
-    that have already happened (real actuals + previously-forecast values fed
-    back in by the forecast loop).
-
-    skip_season_flags: when True, leave season-dependent flags as 0 — the
-    caller is expected to override them with vectorised pre-computations.
-    Used by run_forecast in core/forecast.py to avoid per-day pandas Series
-    construction inside a 365-day loop (~30s saved on a year forecast).
+    log_series: log1p(amount) by date, sorted, for all days before `day`. Those
+        can be real days or days that were just forecast.
+    season: the calendar features for this day (see forecast.season_table).
     """
-    pred_date = pd.Timestamp(pred_date)
-    s = completed_log_series  # caller is responsible for sorting
+    prior = log_series[log_series.index < day]
 
     def lag(n: int) -> float:
-        target = pred_date - pd.Timedelta(days=n)
-        if target in s.index:
-            return float(s.loc[target])
-        # fall through: use most recent value before target
-        prev = s[s.index < pred_date]
-        return float(prev.iloc[-n]) if len(prev) >= n else float(s.iloc[-1]) if len(s) else 0.0
+        wanted = day - pd.Timedelta(days=n)
+        if wanted in prior.index:
+            return float(prior.loc[wanted])
+        return float(prior.iloc[-n]) if len(prior) >= n else float(prior.iloc[-1]) if len(prior) else 0.0
 
-    lag_1 = lag(1)
-    lag_7 = lag(7)
-    lag_14 = lag(14)
-    lag_30 = lag(30)
-
-    # Pre-slice once, reuse for both windows (saves one O(N) op per day)
-    prior = s[s.index < pred_date]
-    last7 = prior.tail(7)
-    last30 = prior.tail(30)
-    r7 = float(last7.mean()) if len(last7) else 0.0
-    r30 = float(last30.mean()) if len(last30) else r7
-    r7_std = float(last7.std(ddof=1)) if len(last7) > 1 else 0.0
-
-    lag_median_recent = float(np.median([lag_1, lag_7, lag_14]))
-    lag1_v7 = lag_1 / (r7 + config.EPS)
-    lag1_v30 = lag_1 / (r30 + config.EPS)
-    lag7_v30 = lag_7 / (r30 + config.EPS)
-
+    lag_1, lag_7, lag_14, lag_30 = lag(1), lag(7), lag(14), lag(30)
+    last7, last30 = prior.tail(7), prior.tail(30)
+    mean7 = float(last7.mean()) if len(last7) else 0.0
+    mean30 = float(last30.mean()) if len(last30) else mean7
     feats = {
-        "day_of_week": int(pred_date.dayofweek),
-        "day_of_month": int(pred_date.day),
-        "month": int(pred_date.month),
-        "week_of_year": int(pred_date.isocalendar().week),
-        "is_weekend": int(pred_date.dayofweek in (4, 5)),
+        "day_of_week": int(day.day_of_week),
+        "day_of_month": int(day.day),
+        "month": int(day.month),
+        "week_of_year": int(day.isocalendar().week),
+        "is_weekend": int(day.day_of_week in (4, 5)),
         "lag_1": lag_1, "lag_7": lag_7, "lag_14": lag_14, "lag_30": lag_30,
-        "lag_median_recent": lag_median_recent,
-        "lag1_vs_7d_mean": lag1_v7,
-        "lag1_vs_30d_mean": lag1_v30,
-        "lag7_vs_30d_mean": lag7_v30,
-        "rolling_7d_mean": r7,
-        "rolling_30d_mean": r30,
-        "rolling_7d_std": r7_std,
+        "lag_median_recent": float(np.median([lag_1, lag_7, lag_14])),
+        "lag1_vs_7d_mean": lag_1 / (mean7 + config.EPS),
+        "lag1_vs_30d_mean": lag_1 / (mean30 + config.EPS),
+        "lag7_vs_30d_mean": lag_7 / (mean30 + config.EPS),
+        "rolling_7d_mean": mean7,
+        "rolling_30d_mean": mean30,
+        "rolling_7d_std": float(last7.std(ddof=1)) if len(last7) > 1 else 0.0,
     }
-    if skip_season_flags:
-        # Caller will populate these — leave as 0 placeholders so the dict
-        # has the full feature set.
-        feats.update({
-            "is_ramadan": 0, "ramadan_day": 0, "ramadan_stage": 0,
-            "post_ramadan_day": 0, "is_post_ramadan": 0,
-            "is_eid_adha": 0, "days_to_eid": 0,
-            "days_since_migration": 0, "is_migration_ramp": 0,
-        })
-    else:
-        dser = pd.Series([pred_date])
-        feats.update({
-            "is_ramadan": int(in_range(dser, config.RAMADAN_RANGES).iloc[0]),
-            "ramadan_day": int(days_into_ramadan(dser).iloc[0]),
-            "ramadan_stage": int(ramadan_stage(dser).iloc[0]),
-            "post_ramadan_day": int(days_post_ramadan(dser).iloc[0]),
-            "is_post_ramadan": int((days_post_ramadan(dser).iloc[0] > 0)),
-            "is_eid_adha": int(in_range(dser, config.EID_ADHA_RANGES).iloc[0]),
-            "days_to_eid": int(days_to_eid_adha(dser).iloc[0]),
-            "days_since_migration": int(get_days_since_migration(dser).iloc[0]),
-            "is_migration_ramp": int(get_is_migration_ramp(dser).iloc[0]),
-        })
-    return feats
+    return feats | {name: season[name] for name in config.FEATURES if name not in feats}
 
 
 # ---------------------------------------------------------------------------

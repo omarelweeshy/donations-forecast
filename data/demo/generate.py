@@ -1,7 +1,8 @@
-"""Synthetic donations history generator for the portfolio demo.
+"""Makes the sample data. Every number here is made up.
 
-Makes a fake daily donations history from 2023 up to any day. When `data/raw/`
-is empty, the data loader calls `history()` so the sample always ends yesterday.
+`history()` gives one amount per day from 2023 up to any day, and `so_far()`
+says how much of today has "come in" by now. The app calls both when
+`data/raw/` is empty, so the sample always ends yesterday.
 Running this file writes the same numbers to `oldweb.csv`.
 
 The shape includes:
@@ -21,16 +22,18 @@ diff only grows by the new days.
 from __future__ import annotations
 
 import csv
-import math
 import random
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-
 
 HERE = Path(__file__).parent
 OUT_PATH = HERE / "oldweb.csv"
 
 START = date(2023, 1, 1)
+AVERAGE_DONATION = 380  # EGP, made up like the rest
+
+# Share of a day's donations that arrives in each hour, busiest after sunset
+HOURS = [1, 1, 1, 1, 1, 2, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 6, 8, 10, 10, 8, 6, 3]
 
 # Loose calendar for synthetic Ramadan + Eid Al-Adha windows (real dates
 # shift each Gregorian year, but exact accuracy doesn't matter for fake data).
@@ -70,12 +73,7 @@ def _eid_window_factor(d: date) -> float:
     if -10 <= delta < 0:
         return 1.0 + (1.2 * (10 + delta) / 10)
     # Eid week (Day 1 .. Day 5): big spike, peaks at -1 and Day 1
-    if delta == -1:    return 5.5
-    if delta == 0:     return 6.0
-    if delta == 1:     return 4.5
-    if delta == 2:     return 3.0
-    if delta in (3, 4): return 2.0
-    return 1.0
+    return {-1: 5.5, 0: 6.0, 1: 4.5, 2: 3.0, 3: 2.0, 4: 2.0}.get(delta, 1.0)
 
 
 def daily_amount(d: date, rng: random.Random) -> int:
@@ -117,9 +115,17 @@ def history(end: date) -> list[tuple[date, int]]:
     return [(d, daily_amount(d, rng)) for d in days]
 
 
+def so_far(now: datetime) -> tuple[float, int]:
+    """(EGP, donations) that today has collected by `now`. It grows all day and ends at the day's total."""
+    total = history(now.date())[-1][1]
+    done = sum(HOURS[: now.hour]) + HOURS[now.hour] * now.minute / 60
+    amount = round(total * done / sum(HOURS))
+    return float(amount), amount // AVERAGE_DONATION
+
+
 def main() -> None:
     rows = [("date", "amount_egp")]
-    rows += [(d.isoformat(), str(a)) for d, a in history(date.today() - timedelta(days=1))]
+    rows += [(d.isoformat(), str(a)) for d, a in history(datetime.now().astimezone().date() - timedelta(days=1))]
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT_PATH, "w", newline="", encoding="utf-8") as f:
